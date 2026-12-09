@@ -40346,7 +40346,13 @@ Connection: close
         )
         .await,
     );
-    assert_evaluate(&mut state, "4", "document.getElementById('r').value", json!("5000")).await;
+    assert_evaluate(
+        &mut state,
+        "4",
+        "document.getElementById('r').value",
+        json!("5000"),
+    )
+    .await;
     // The final step is a real arrow key press: the page sees a trusted
     // keydown/keyup pair, and input/change arrive trusted with the new value.
     assert_evaluate(
