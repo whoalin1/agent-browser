@@ -40295,3 +40295,75 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
 }
+
+#[tokio::test]
+#[ignore]
+async fn e2e_click_accepts_cover_that_is_part_of_the_same_control() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let _req = String::from_utf8_lossy(&buffer[..n]);
+                let body = "<!doctype html><body>                    <style>                      .wrap { position: relative; display: inline-block; width: 22px; height: 22px }                      .wrap input { position: absolute; inset: 0; margin: 0; opacity: 0 }                      .face { position: absolute; inset: 0; border: 2px solid #777; border-radius: 50% }                    </style>                    <span class='wrap'><input type='radio' name='q' id='radio-no' value='No' aria-label='No'><div class='face'></div></span>                    <article style='position: relative'>                      <h3><a id='story-link' href='/story/2'>New bridge opens downtown</a></h3>                      <a href='/story/2' style='position: absolute; inset: 0' aria-hidden='true' tabindex='-1'></a>                    </article>                    </body>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: text/html
+Content-Length: {}
+Connection: close
+
+{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/")}),
+            &mut state,
+        )
+        .await,
+    );
+
+    // (A) The drawn face is part of the same control: the click goes through
+    // and the radio ends up checked.
+    let radio = execute_command(
+        &json!({"id": "3", "action": "click", "selector": "#radio-no"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&radio);
+    assert_evaluate(
+        &mut state,
+        "4",
+        "document.getElementById('radio-no').checked",
+        json!(true),
+    )
+    .await;
+
+    // (B) The cover is a link to the same href with the same target: clicking
+    // the headline link navigates as a person's click does.
+    let link = execute_command(
+        &json!({"id": "5", "action": "click", "selector": "#story-link"}),
+        &mut state,
+    )
+    .await;
+    assert_success(&link);
+    assert_evaluate(&mut state, "6", "location.pathname", json!("/story/2")).await;
+
+    server.abort();
+}
