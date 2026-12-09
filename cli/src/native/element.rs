@@ -1205,7 +1205,7 @@ async fn is_native_check_control(client: &CdpClient, session_id: &str, object_id
         .unwrap_or(false)
 }
 
-const NATIVE_CHECK_CONTROL_JS: &str = "function() { return Boolean(this && this.nodeType === 1 && this.localName === 'input' && (this.type === 'checkbox' || this.type === 'radio')); }";
+pub(crate) const NATIVE_CHECK_CONTROL_JS: &str = "function() { return Boolean(this && this.nodeType === 1 && this.localName === 'input' && (this.type === 'checkbox' || this.type === 'radio')); }";
 
 /// A zero-area or clipped native checkbox or radio is pressed through its
 /// associated label's geometry, and the browser must still deliver the press to

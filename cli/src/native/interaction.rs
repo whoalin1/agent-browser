@@ -96,7 +96,7 @@ async fn click_element(
     iframe_sessions: &HashMap<String, String>,
     require_actionable: bool,
 ) -> Result<ClickResult, String> {
-    let (x, y, effective_session_id) = resolve_element_center(
+    let resolved = resolve_element_center(
         client,
         session_id,
         ref_map,
@@ -104,7 +104,25 @@ async fn click_element(
         iframe_sessions,
         require_actionable,
     )
-    .await?;
+    .await;
+    let (x, y, effective_session_id) = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) if require_actionable && error.contains(" is covered by ") => {
+            match keyboard_activate_same_control_cover(
+                client,
+                session_id,
+                ref_map,
+                selector_or_ref,
+                iframe_sessions,
+            )
+            .await?
+            {
+                Some(result) => return Ok(result),
+                None => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
     // A click-triggered dialog can fire on the frame's own session (OOPIF) or
     // on the top-level page session; both count as "ours". A dialog on any
     // other session belongs to a background tab and must not abort this click.
@@ -123,6 +141,133 @@ async fn click_element(
     result.position = (x + offset.0, y + offset.1);
     (result.x, result.y) = result.position;
     Ok(result)
+}
+
+/// Probe for a native check control covered at its click point: returns the
+/// control's center when the smallest element holding both the cover and the
+/// control contains no other control (so the cover is part of the control a
+/// person perceives), null otherwise.
+const SAME_CONTROL_COVER_PROBE_JS: &str = r#"function() {
+    var el = this;
+    if (!el || el.nodeType !== 1) return null;
+    var r = el.getBoundingClientRect();
+    var cx = r.left + r.width / 2;
+    var cy = r.top + r.height / 2;
+    var hit = el.ownerDocument.elementFromPoint(cx, cy);
+    if (!hit || hit === el || el.contains(hit)) return null;
+    var container = null;
+    for (var n = el.parentElement; n; n = n.parentElement) {
+        if (n.contains(hit)) { container = n; break; }
+    }
+    if (!container) return null;
+    var others = container.querySelectorAll('input, select, textarea, button, [role="button"], [role="checkbox"], [role="radio"], [role="switch"]');
+    for (var i = 0; i < others.length; i++) {
+        if (others[i] !== el) return null;
+    }
+    // The cover of a control's own face is control-sized; a banner or overlay
+    // that extends beyond the control's box belongs to something else.
+    var hr = hit.getBoundingClientRect();
+    var tol = 8;
+    if (hr.left < r.left - tol || hr.top < r.top - tol || hr.right > r.right + tol || hr.bottom > r.bottom + tol) return null;
+    return { x: cx, y: cy };
+}"#;
+
+async fn eval_on_object(
+    client: &CdpClient,
+    session: &str,
+    object_id: &str,
+    js: &str,
+) -> Result<Value, String> {
+    let result = client
+        .send_command(
+            "Runtime.callFunctionOn",
+            Some(serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": js,
+                "returnByValue": true,
+                "awaitPromise": true,
+            })),
+            Some(session),
+        )
+        .await?;
+    Ok(result
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+/// Keyboard activation for a native checkbox or radio whose click point is
+/// covered by part of the same control. No pointer press can reach the input,
+/// so it is focused and activated with Space, with a read-back of `checked`.
+/// Returns `None` when the target is not such a control or the cover is not
+/// part of it, leaving the original coverage error in place.
+async fn keyboard_activate_same_control_cover(
+    client: &CdpClient,
+    session_id: &str,
+    ref_map: &RefMap,
+    selector_or_ref: &str,
+    iframe_sessions: &HashMap<String, String>,
+) -> Result<Option<ClickResult>, String> {
+    let (object_id, effective_session_id) = resolve_element_object_id(
+        client,
+        session_id,
+        ref_map,
+        selector_or_ref,
+        iframe_sessions,
+    )
+    .await?;
+    let is_check = eval_on_object(
+        client,
+        &effective_session_id,
+        &object_id,
+        super::element::NATIVE_CHECK_CONTROL_JS,
+    )
+    .await?
+    .as_bool()
+    .unwrap_or(false);
+    if !is_check {
+        return Ok(None);
+    }
+    let probe = eval_on_object(
+        client,
+        &effective_session_id,
+        &object_id,
+        SAME_CONTROL_COVER_PROBE_JS,
+    )
+    .await?;
+    let (Some(x), Some(y)) = (
+        probe.get("x").and_then(Value::as_f64),
+        probe.get("y").and_then(Value::as_f64),
+    ) else {
+        return Ok(None);
+    };
+    let checked_js = "function() { return this.checked === true; }";
+    let before = eval_on_object(client, &effective_session_id, &object_id, checked_js)
+        .await?
+        .as_bool()
+        .unwrap_or(false);
+    eval_on_object(client, &effective_session_id, &object_id, FOCUS_JS).await?;
+    dispatch_single_key_event(client, &effective_session_id, " ", "keyDown", None).await?;
+    dispatch_single_key_event(client, &effective_session_id, " ", "keyUp", None).await?;
+    let after = eval_on_object(client, &effective_session_id, &object_id, checked_js)
+        .await?
+        .as_bool()
+        .unwrap_or(false);
+    if !before && !after {
+        return Err(format!(
+            "Element '{}' is covered by part of its own control and activating it with the keyboard did not change its checked state",
+            selector_or_ref
+        ));
+    }
+    let offset =
+        session_viewport_offset(client, session_id, &effective_session_id, iframe_sessions).await?;
+    let position = (x + offset.0, y + offset.1);
+    Ok(Some(ClickResult {
+        position,
+        x: position.0,
+        y: position.1,
+        ..ClickResult::default()
+    }))
 }
 
 pub async fn hover(
