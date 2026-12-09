@@ -315,6 +315,13 @@ impl FormControl for CdpControl<'_> {
             .map_err(cdp_error)
     }
 
+    async fn press_key(&mut self, key: &str) -> Result<Option<()>, CallError> {
+        press_named_key(self.client, self.page_session, key)
+            .await
+            .map_err(cdp_error)?;
+        Ok(Some(()))
+    }
+
     async fn click(&mut self) -> Result<(f64, f64), CallError> {
         let (x, y, through_label) = place_object_click_point(
             self.client,
@@ -959,6 +966,16 @@ async fn dispatch_single_key_event(
         &single_key_event_params(key, event_type, modifiers),
     )
     .await
+}
+
+/// Presses a named key at the focused element as one keydown/keyup pair.
+pub(crate) async fn press_named_key(
+    client: &CdpClient,
+    session_id: &str,
+    key: &str,
+) -> Result<(), String> {
+    dispatch_single_key_event(client, session_id, key, "keyDown", None).await?;
+    dispatch_single_key_event(client, session_id, key, "keyUp", None).await
 }
 
 /// Resolves pixel `(dx, dy)` deltas from a `scroll` command payload.

@@ -331,6 +331,11 @@ pub(crate) trait FormControl {
     async fn click_hidden_label(&mut self) -> Result<Option<(f64, f64)>, CallError> {
         Ok(None)
     }
+    /// Presses a named key like `ArrowRight` at the focused element, as one
+    /// real keydown/keyup pair. `None` means the engine has no such path.
+    async fn press_key(&mut self, _key: &str) -> Result<Option<()>, CallError> {
+        Ok(None)
+    }
     /// Whether the last pointer press went through an associated label. Such a
     /// press is a real activation, so a page that cancels it must not get a
     /// second, DOM-level click.
@@ -579,6 +584,95 @@ struct ValueSet {
 /// takes any CSS color it stores as that color's `#rrggbb`; one it stores as
 /// another color is refused. The result is later compared with the value the
 /// browser stored, not the text given.
+/// Fills a range input the way a person commits one: the value is set one
+/// step short of the target and the final step is a real arrow key press, so
+/// the page sees the trusted key events a keyboard change carries. `None`
+/// means the key path cannot apply — the value does not sit on the step grid,
+/// or no intermediate step reaches it, or the engine has no key press — and
+/// the caller falls back to setting the value directly.
+async fn fill_range_with_key(
+    control: &mut impl FormControl,
+    value: &str,
+) -> Result<Option<FormOutcome>, CallError> {
+    let js = r#"function(value) {
+        /*RETARGET*/
+        const minimum = el.min !== '' ? Number(el.min) : 0;
+        const maximum = el.max !== '' ? Number(el.max) : 100;
+        const text = value.trim();
+        const number = Number(text);
+        if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(text) || number < minimum || number > maximum) {
+            return { malformed: true };
+        }
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        const old = el.value;
+        set.call(el, text);
+        const stored = el.value;
+        set.call(el, old);
+        // A target off the step grid can never be the result of an arrow step;
+        // the direct set reports the snap instead.
+        if (Number(stored) !== number) {
+            return { offGrid: true };
+        }
+        const step = el.step === 'any' || el.step === '' ? 1 : Number(el.step);
+        let intermediate = null;
+        let key = null;
+        if (number - step >= minimum) {
+            intermediate = number - step;
+            key = 'ArrowRight';
+        } else if (number + step <= maximum) {
+            intermediate = number + step;
+            key = 'ArrowLeft';
+        }
+        if (key === null) {
+            return { offGrid: true };
+        }
+        return { key, intermediate: String(intermediate), expected: stored };
+    }"#
+    .replace("/*RETARGET*/", RETARGET_JS);
+    let plan = control.call(&js, vec![json!(value)]).await?;
+    if plan.get("malformed").and_then(Value::as_bool) == Some(true)
+        || plan.get("offGrid").and_then(Value::as_bool) == Some(true)
+    {
+        return Ok(None);
+    }
+    let (Some(key), Some(intermediate), Some(expected)) = (
+        plan.get("key").and_then(Value::as_str),
+        plan.get("intermediate").and_then(Value::as_str),
+        plan.get("expected").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+
+    if focus_target(control, "filled", true).await.is_err() {
+        return Ok(None);
+    }
+    let js = r#"function(value) {
+        /*RETARGET*/
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        set.call(el, value);
+        return el.value;
+    }"#
+    .replace("/*RETARGET*/", RETARGET_JS);
+    control.call(&js, vec![json!(intermediate)]).await?;
+    match control.press_key(key).await {
+        Ok(Some(())) => {}
+        // An engine without a key path, or a press that failed, leaves the
+        // intermediate value set without events; the direct set restores the
+        // behavior the action would have had without the key path.
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            let _ = set_value_input(control, value).await;
+            return Err(error);
+        }
+    }
+    let read = read_after(probe(control)).await?;
+    let warning = match &read {
+        AfterRead::Value(after) => fill_warning(after, expected),
+        other => unverified_warning(other),
+    };
+    Ok(Some(FormOutcome::warn(warning)))
+}
+
 async fn set_value_input(
     control: &mut impl FormControl,
     value: &str,
@@ -764,6 +858,11 @@ async fn fill_steps(control: &mut impl FormControl, value: &str) -> Result<FormO
     precheck(control, "fill").await?;
     let before = probe_before(control).await?;
     if before.value_input {
+        if before.input_type == "range" {
+            if let Some(outcome) = fill_range_with_key(control, value).await? {
+                return Ok(outcome);
+            }
+        }
         let set = match set_value_input(control, value).await {
             Ok(set) => set,
             Err(CallError::Failed(error)) if form_error_code(&error).is_some() => {

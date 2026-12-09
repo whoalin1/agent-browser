@@ -370,6 +370,18 @@ impl FormControl for FirefoxControl<'_> {
             .map_err(resolve_error)
     }
 
+    async fn press_key(&mut self, key: &str) -> Result<Option<()>, CallError> {
+        let target = self.target.clone();
+        let ff = self.session()?;
+        let context = edit_context(ff, Some(&target))
+            .await
+            .map_err(resolve_error)?;
+        perform_actions(ff, &context, key_chord_actions(key))
+            .await
+            .map_err(resolve_error)?;
+        Ok(Some(()))
+    }
+
     async fn click(&mut self) -> Result<(f64, f64), CallError> {
         let target = self.target.clone();
         let outcome = act_element(
