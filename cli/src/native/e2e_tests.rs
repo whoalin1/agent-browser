@@ -40295,3 +40295,98 @@ async fn e2e_observe_frame_drops_tab_baseline_selector() {
 
     assert_success(&execute_command(&json!({ "id": "9", "action": "close" }), &mut state).await);
 }
+
+#[tokio::test]
+#[ignore]
+async fn e2e_fill_range_commits_with_trusted_key_events() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 4096];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let _req = String::from_utf8_lossy(&buffer[..n]);
+                let body = "<!doctype html><body>                    <input id='r' type='range' min='0' max='20000' step='100' value='15000' aria-label='Max'>                    <script>                      window.__events = [];                      for (const type of ['keydown', 'keyup', 'input', 'change'])                        r.addEventListener(type, (e) => window.__events.push(type + ':' + r.value + (e.isTrusted ? '' : ':synthetic')));                    </script>                    </body>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK
+Content-Type: text/html
+Content-Length: {}
+Connection: close
+
+{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({"id": "1", "action": "launch", "headless": true}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({"id": "2", "action": "navigate", "url": format!("http://127.0.0.1:{port}/")}),
+            &mut state,
+        )
+        .await,
+    );
+
+    assert_success(
+        &execute_command(
+            &json!({"id": "3", "action": "fill", "selector": "#r", "value": "5000"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(&mut state, "4", "document.getElementById('r').value", json!("5000")).await;
+    // The final step is a real arrow key press: the page sees a trusted
+    // keydown/keyup pair, and input/change arrive trusted with the new value.
+    assert_evaluate(
+        &mut state,
+        "5",
+        "window.__events.filter(e => e.startsWith('keyup:')).length",
+        json!(1),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "6",
+        "window.__events.filter(e => e === 'input:5000' || e === 'change:5000').length",
+        json!(2),
+    )
+    .await;
+    assert_evaluate(
+        &mut state,
+        "7",
+        "window.__events.every(e => !e.endsWith(':synthetic'))",
+        json!(true),
+    )
+    .await;
+
+    // A value off the step grid cannot be an arrow step away, so the fill
+    // falls back to the direct set and the browser snaps it to the grid.
+    assert_success(
+        &execute_command(
+            &json!({"id": "8", "action": "fill", "selector": "#r", "value": "5050"}),
+            &mut state,
+        )
+        .await,
+    );
+    assert_evaluate(
+        &mut state,
+        "9",
+        "Number(document.getElementById('r').value) % 100 === 0",
+        json!(true),
+    )
+    .await;
+
+    server.abort();
+}
