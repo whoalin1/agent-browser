@@ -1846,6 +1846,15 @@ pub(crate) const BLOCKER_AT_JS: &str = r#"(doc, el, x, y, rejectInteractiveDesce
     if (!hitInteractiveInsideLabel && hitLabel && (hitLabel.control === el || hitLabel.contains(el))) return null;
     const elLabel = el.closest ? el.closest('label') : null;
     if (!hitInteractiveInsideLabel && elLabel && elLabel.contains(hit)) return null;
+    // An overlay link to the same href with the same target is part of the
+    // control a person perceives: the click follows it to the same place.
+    if (el.tagName === 'A') {
+        for (let n = hit; n; n = up(n)) {
+            if (n === el) break;
+            if (n.tagName === 'A' && n.href === el.href && n.target === el.target) return null;
+            if (n === (el.ownerDocument && el.ownerDocument.body)) break;
+        }
+    }
     let desc = hit.tagName.toLowerCase();
     if (hit.id) desc += '#' + hit.id;
     else if (typeof hit.className === 'string' && hit.className.trim())
